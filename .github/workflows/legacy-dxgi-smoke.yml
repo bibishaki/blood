@@ -1,0 +1,159 @@
+name: Legacy DXGI smoke test
+
+on:
+  push:
+    branches:
+      - feature/legacy-dxgi-support
+    paths:
+      - ".github/workflows/legacy-dxgi-smoke.yml"
+      - "pkg/ui/**"
+      - "compiler/**"
+      - "std/**"
+      - "package.blood"
+      - "workspace.blood"
+      - "tools/**"
+      - ".github/release/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: legacy-dxgi-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  emit-windows-ir:
+    name: Emit Windows bootstrap IR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install pinned Linux seed compiler
+        run: .github/release/seed.sh linux-x86_64
+
+      - name: Emit Windows x64 compiler bootstrap
+        env:
+          BLOOD_CPU: x86-64
+          BLOOD_STD_STORE: "0"
+          BLOOD_OBJ_CACHE: "0"
+        run: |
+          set -euo pipefail
+          blood --version
+          blood load --stage-only .
+          blood build blood.drive.main --emit-ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/win-ir"
+          test -f "$RUNNER_TEMP/win-ir/MANIFEST.txt"
+          test -f "$RUNNER_TEMP/win-ir/bootstrap.ps1"
+          grep -qx 'target: x86_64-pc-windows-msvc' "$RUNNER_TEMP/win-ir/MANIFEST.txt"
+          grep -qE '^cflags:(.* )?-march=x86-64( |$)' "$RUNNER_TEMP/win-ir/MANIFEST.txt"
+          grep -qE '^[0-9]{4}-[^ ]+\.ll [0-9]' "$RUNNER_TEMP/win-ir/MANIFEST.txt"
+
+      - name: Upload Windows bootstrap IR
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-dxgi-win-ir
+          path: ${{ runner.temp }}/win-ir
+          if-no-files-found: error
+          retention-days: 2
+
+  build-smoke-exe:
+    name: Build native Windows smoke-test executable
+    needs: emit-windows-ir
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      BLOOD_CPU: x86-64
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install MSVC, Windows SDK and pinned LLVM
+        uses: ./.github/actions/install-llvm-windows
+        with:
+          llvm-version: "21.1.8"
+          llvm-archive: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+          llvm-sha256: "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+
+      - name: Download bootstrap IR
+        uses: actions/download-artifact@v4
+        with:
+          name: legacy-dxgi-win-ir
+          path: ${{ runner.temp }}/win-ir
+
+      - name: Bootstrap compiler and build standard library
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ir = Join-Path $env:RUNNER_TEMP 'win-ir'
+          pwsh -NoProfile -File (Join-Path $ir 'bootstrap.ps1')
+          $seed = Join-Path $ir 'blood0.exe'
+          if (-not (Test-Path -LiteralPath $seed)) {
+            throw "Windows bootstrap did not produce blood0.exe"
+          }
+          & $seed load --stage-only .
+          if ($LASTEXITCODE -ne 0) { throw "blood0 load failed ($LASTEXITCODE)" }
+          & $seed build blood.drive.main -o .\blood.exe
+          if ($LASTEXITCODE -ne 0) { throw "Building blood.exe failed ($LASTEXITCODE)" }
+          & .\blood.exe build --std-store .\std-store
+          if ($LASTEXITCODE -ne 0) { throw "Building std-store failed ($LASTEXITCODE)" }
+          $env:BLOOD_STD_STORE = (Resolve-Path .\std-store).Path
+          & .\blood.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "New compiler did not start ($LASTEXITCODE)" }
+
+      - name: Build the native UI smoke-test executable
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:BLOOD_STD_STORE = (Resolve-Path .\std-store).Path
+          & .\blood.exe build ui.legacy_window.main -o .\legacy-window.exe
+          if ($LASTEXITCODE -ne 0) { throw "Building legacy-window.exe failed ($LASTEXITCODE)" }
+          if (-not (Test-Path -LiteralPath .\legacy-window.exe)) {
+            throw "legacy-window.exe was not created"
+          }
+          Get-Item .\legacy-window.exe | Format-List Name,Length,LastWriteTime
+          Get-FileHash .\legacy-window.exe -Algorithm SHA256 | Format-List
+
+      - name: Prepare compact test package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'legacy-dxgi-smoke'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item .\legacy-window.exe (Join-Path $out 'legacy-window.exe')
+          @"
+          Legacy DXGI native-window smoke test
+
+          Run legacy-window.exe on the target Windows computer.
+          Expected: a window titled "Blood - Legacy DXGI Test" appears and displays
+          "Hello from Blood!" and "The native Windows window is open."
+          Press Esc to close it.
+
+          This executable was built from commit $env:GITHUB_SHA.
+          It is a test build, not a general Blood compiler release.
+          "@ | Set-Content -LiteralPath (Join-Path $out 'README.txt') -Encoding utf8
+          Get-FileHash (Join-Path $out 'legacy-window.exe') -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  legacy-window.exe" } |
+            Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+          Compress-Archive -Path (Join-Path $out '*') -DestinationPath (Join-Path $env:RUNNER_TEMP 'legacy-dxgi-smoke.zip') -Force
+
+      - name: Upload compact smoke-test package
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-dxgi-smoke-windows-x64
+          path: ${{ runner.temp }}/legacy-dxgi-smoke.zip
+          if-no-files-found: error
+          retention-days: 14
