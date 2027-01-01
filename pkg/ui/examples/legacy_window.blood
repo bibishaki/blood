@@ -1,0 +1,35 @@
+/// Minimal native-window smoke test for the legacy DXGI compatibility branch.
+/// Build with: blood build ui.legacy_window.main -o legacy-window
+/// Run: .\\legacy-window.exe
+namespace ui.legacy_window
+
+@derive(Copy, Eq)
+pub enum Msg { Quit }
+
+@derive(Copy)
+pub struct State {}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let title = v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) })
+    let body = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_USER) })
+    v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets.all(32.0) }), gap: 18.0 }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+        v.text("title", "Hello from Blood!", title)
+        v.text("message", "The native Windows window is open.", body)
+        v.text("detail", "Legacy DXGI compatibility test", body)
+        v.text("hint", "Press Esc to close this window.", body)
+    }
+}
+
+pub fn on(s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Quit => cmds.quit()
+    }
+    cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.run("Blood - Legacy DXGI Test", 560.0, 300.0, State {}, draw, on)
+    }
+}
