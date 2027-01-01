@@ -1,7 +1,6 @@
 // Owned D3D12 renderer for ui on Windows (pkg/ui/win/d3d12_win.c):
-// - 1 shared ID3D12Device across windows, selected via IDXGIFactory6::EnumAdapterByGpuPreference
-//   (DXGI_GPU_PREFERENCE_MINIMUM_POWER) + IDXGIAdapter1::GetDesc1 before D3D12CreateDevice
-//   (zero Optimus dGPU wakes), with clean EnumWarpAdapter fallback for headless CI.
+// - 1 shared ID3D12Device across windows. Uses IDXGIFactory6::EnumAdapterByGpuPreference
+//   when available, and falls back to IDXGIFactory4/EnumAdapters1 on older Windows 10 releases.
 // - Tightly bounded descriptor heaps: shader-visible SRV heap sized from MAX_IMAGES, 8-slot RTV heap,
 //   2 static root-signature samplers (0 sampler heap).
 // - Triple-buffered persistently mapped UPLOAD ring, 7 instanced scene PSOs
@@ -40,8 +39,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Exact IID_IDXGIFactory6 from Windows SDK dxgi1_6.h (older Windows 10 SDKs such as
-// 10.0.19041.0 may not export it from dxguid.lib).
+// Exact DXGI factory IIDs. Keep local definitions so the linker does not depend on dxguid.lib
+// exporting these symbols; the runtime QueryInterface decides whether Factory6 is available.
+static const GUID UI_IID_IDXGIFactory4 = {
+    0x1bc6ea02u, 0xef36u, 0x464fu, { 0xbfu, 0x0cu, 0x21u, 0xcau, 0x39u, 0xe5u, 0x16u, 0x8au }
+};
 static const GUID UI_IID_IDXGIFactory6 = {
     0xc1b6694fu, 0xff09u, 0x44a9u, { 0xb0u, 0x3cu, 0x77u, 0x90u, 0x0au, 0x0au, 0x1du, 0x17u }
 };
@@ -189,7 +191,7 @@ static uint64_t now_us(void) {
 // Process-wide refcounted generation-based ID3D12Device + Root Signature + PSOs
 // -----------------------------------------------------------------------------
 typedef struct UiWinShared {
-    IDXGIFactory6       *factory;
+    IDXGIFactory4       *factory;
     ID3D12Device        *device;
     ID3D12CommandQueue  *queue;
     ID3D12RootSignature *root_sig;
@@ -560,10 +562,10 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
     UINT dxgi_flags = g_debug_layer_on ? DXGI_CREATE_FACTORY_DEBUG : 0u;
     if (env_is_one("BLOOD_UI_FORCE_WARP")) prefer_warp = true;
 
-    HRESULT hr = CreateDXGIFactory2(dxgi_flags, &UI_IID_IDXGIFactory6, (void **)&s->factory);
+    HRESULT hr = CreateDXGIFactory2(dxgi_flags, &UI_IID_IDXGIFactory4, (void **)&s->factory);
     if (FAILED(hr) || !s->factory) {
         if (dxgi_flags != 0u) {
-            hr = CreateDXGIFactory2(0u, &UI_IID_IDXGIFactory6, (void **)&s->factory);
+            hr = CreateDXGIFactory2(0u, &UI_IID_IDXGIFactory4, (void **)&s->factory);
         }
         if (FAILED(hr) || !s->factory) {
             shared_destroy(s);
@@ -571,16 +573,27 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
         }
     }
 
+    // DXGI 1.6 / IDXGIFactory6 is optional: Windows 10 1607 only exposes Factory4.
+    // Keep Factory4 as the owned base interface and use Factory6 solely for preferred-GPU
+    // enumeration on newer systems.
+    IDXGIFactory6 *factory6 = NULL;
+    (void)IDXGIFactory4_QueryInterface(s->factory, &UI_IID_IDXGIFactory6, (void **)&factory6);
+
     s->is_warp = false;
     if (!prefer_warp) {
-        // Select minimum-power adapter and inspect GetDesc1 BEFORE D3D12CreateDevice so Optimus
-        // dGPUs are never woken by enumeration or device creation.
+        // Prefer minimum-power enumeration when DXGI 1.6 exists. Older systems use the
+        // compatible IDXGIFactory1::EnumAdapters1 path; both paths inspect GetDesc1 before
+        // D3D12CreateDevice and skip software adapters.
         for (UINT idx = 0u;; idx++) {
             IDXGIAdapter1 *adapter = NULL;
-            hr = IDXGIFactory6_EnumAdapterByGpuPreference(
-                s->factory, idx, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
-                &IID_IDXGIAdapter1, (void **)&adapter
-            );
+            if (factory6) {
+                hr = IDXGIFactory6_EnumAdapterByGpuPreference(
+                    factory6, idx, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                    &IID_IDXGIAdapter1, (void **)&adapter
+                );
+            } else {
+                hr = IDXGIFactory1_EnumAdapters1((IDXGIFactory1 *)s->factory, idx, &adapter);
+            }
             if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !adapter) break;
             DXGI_ADAPTER_DESC1 desc;
             memset(&desc, 0, sizeof(desc));
@@ -602,10 +615,12 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
         }
     }
 
+    COM_RELEASE(factory6);
+
     if (!s->device) {
         // Headless CI / software fallback: WARP adapter via IDXGIFactory4::EnumWarpAdapter.
         IDXGIAdapter1 *warp = NULL;
-        hr = IDXGIFactory6_EnumWarpAdapter(s->factory, &IID_IDXGIAdapter1, (void **)&warp);
+        hr = IDXGIFactory4_EnumWarpAdapter(s->factory, &IID_IDXGIAdapter1, (void **)&warp);
         if (SUCCEEDED(hr) && warp) {
             hr = D3D12CreateDevice((IUnknown *)warp, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&s->device);
             COM_RELEASE(warp);
@@ -1326,13 +1341,13 @@ static HRESULT create_swapchain_with_flags(
 ) {
     *out_sc1 = NULL;
     if (g->surf.kind == UI_WIN_SURFACE_DCOMP) {
-        return IDXGIFactory6_CreateSwapChainForComposition(
-            g->shared->factory, (IUnknown *)g->shared->queue, scd, NULL, out_sc1
+        return IDXGIFactory2_CreateSwapChainForComposition(
+            (IDXGIFactory2 *)g->shared->factory, (IUnknown *)g->shared->queue, scd, NULL, out_sc1
         );
     }
     if (g->surf.kind == UI_WIN_SURFACE_HWND && g->surf.hwnd) {
-        return IDXGIFactory6_CreateSwapChainForHwnd(
-            g->shared->factory, (IUnknown *)g->shared->queue, (HWND)g->surf.hwnd,
+        return IDXGIFactory2_CreateSwapChainForHwnd(
+            (IDXGIFactory2 *)g->shared->factory, (IUnknown *)g->shared->queue, (HWND)g->surf.hwnd,
             scd, NULL, NULL, out_sc1
         );
     }
